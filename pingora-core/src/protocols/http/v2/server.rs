@@ -109,6 +109,8 @@ pub struct HttpSession {
     pub write_timeout: Option<Duration>,
     // How long to wait when draining (discarding) request body
     total_drain_timeout: Option<Duration>,
+    // When this is enabled informational response headers will not be proxied downstream
+    ignore_info_resp: bool,
 }
 
 impl HttpSession {
@@ -150,6 +152,7 @@ impl HttpSession {
                 digest,
                 write_timeout: None,
                 total_drain_timeout: None,
+                ignore_info_resp: false,
             }
         }))
     }
@@ -261,6 +264,11 @@ impl HttpSession {
         self.total_drain_timeout
     }
 
+    /// Sets whether we ignore writing informational responses downstream.
+    pub fn set_ignore_info_resp(&mut self, ignore: bool) {
+        self.ignore_info_resp = ignore;
+    }
+
     // the write_* don't have timeouts because the actual writing happens on the connection
     // not here.
 
@@ -279,9 +287,30 @@ impl HttpSession {
         }
 
         if header.status.is_informational() {
-            // ignore informational response 1xx header because send_response() can only be called once
-            // https://github.com/hyperium/h2/issues/167
-            debug!("ignoring informational headers");
+            if header.status == http::StatusCode::SWITCHING_PROTOCOLS {
+                // 101 Switching Protocols is not valid in HTTP/2
+                debug!("ignoring 101 Switching Protocols in HTTP/2");
+                return Ok(());
+            }
+
+            if self.ignore_info_resp {
+                debug!("ignoring informational headers");
+                return Ok(());
+            }
+
+            let mut resp = Response::builder().status(header.status);
+            for (name, value) in header.headers.iter() {
+                resp = resp.header(name, value);
+            }
+            let resp = resp.body(()).or_err(
+                ErrorType::H2Error,
+                "failed to build informational response",
+            )?;
+
+            self.send_response
+                .send_informational(resp)
+                .or_err(ErrorType::H2Error, "failed to send informational response")?;
+
             return Ok(());
         }
 
@@ -832,6 +861,249 @@ mod test {
 
         for handle in handles {
             // ensure no panics
+            assert!(handle.await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_h2_informational_103_early_hints() {
+        let (client, server) = duplex(65536);
+        let server_body = "hello";
+
+        let mut handles = vec![];
+        handles.push(tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                connection.await.unwrap();
+            });
+
+            let mut h2 = h2.ready().await.unwrap();
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("https://www.example.com/")
+                .body(())
+                .unwrap();
+
+            let (mut response, _) = h2.send_request(request, true).unwrap();
+
+            // Poll for the 103 informational response
+            let informational =
+                futures::future::poll_fn(|cx| response.poll_informational(cx)).await;
+            let info_resp = informational.unwrap().unwrap();
+            assert_eq!(info_resp.status(), 103);
+            assert_eq!(
+                info_resp.headers().get("link").unwrap(),
+                "</style.css>; rel=preload"
+            );
+
+            // Then get the final 200 response
+            let (head, mut body) = response.await.unwrap().into_parts();
+            assert_eq!(head.status, 200);
+            let data = body.data().await.unwrap().unwrap();
+            assert_eq!(data, server_body);
+        }));
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+
+        while let Some(mut http) = HttpSession::from_h2_conn(&mut connection, digest.clone())
+            .await
+            .unwrap()
+        {
+            handles.push(tokio::spawn(async move {
+                // Send 103 Early Hints
+                let mut header_103 = ResponseHeader::build(103, None).unwrap();
+                header_103
+                    .insert_header("link", "</style.css>; rel=preload")
+                    .unwrap();
+                http.write_response_header(Box::new(header_103), false)
+                    .unwrap();
+
+                // Send 200 final response
+                let response_header = Box::new(ResponseHeader::build(200, None).unwrap());
+                http.write_response_header(response_header, false).unwrap();
+                http.write_body(server_body.into(), true).await.unwrap();
+            }));
+        }
+        for handle in handles {
+            assert!(handle.await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_h2_multiple_informational_responses() {
+        let (client, server) = duplex(65536);
+        let server_body = "hello";
+
+        let mut handles = vec![];
+        handles.push(tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                connection.await.unwrap();
+            });
+
+            let mut h2 = h2.ready().await.unwrap();
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("https://www.example.com/")
+                .body(())
+                .unwrap();
+
+            let (mut response, _) = h2.send_request(request, true).unwrap();
+
+            // First 103
+            let info1 = futures::future::poll_fn(|cx| response.poll_informational(cx)).await;
+            assert_eq!(info1.unwrap().unwrap().status(), 103);
+
+            // Second 103
+            let info2 = futures::future::poll_fn(|cx| response.poll_informational(cx)).await;
+            assert_eq!(info2.unwrap().unwrap().status(), 103);
+
+            // Final 200
+            let (head, mut body) = response.await.unwrap().into_parts();
+            assert_eq!(head.status, 200);
+            let data = body.data().await.unwrap().unwrap();
+            assert_eq!(data, server_body);
+        }));
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+
+        while let Some(mut http) = HttpSession::from_h2_conn(&mut connection, digest.clone())
+            .await
+            .unwrap()
+        {
+            handles.push(tokio::spawn(async move {
+                let mut header_103a = ResponseHeader::build(103, None).unwrap();
+                header_103a
+                    .insert_header("link", "</style.css>; rel=preload")
+                    .unwrap();
+                http.write_response_header(Box::new(header_103a), false)
+                    .unwrap();
+
+                let mut header_103b = ResponseHeader::build(103, None).unwrap();
+                header_103b
+                    .insert_header("link", "</app.js>; rel=preload")
+                    .unwrap();
+                http.write_response_header(Box::new(header_103b), false)
+                    .unwrap();
+
+                let response_header = Box::new(ResponseHeader::build(200, None).unwrap());
+                http.write_response_header(response_header, false).unwrap();
+                http.write_body(server_body.into(), true).await.unwrap();
+            }));
+        }
+        for handle in handles {
+            assert!(handle.await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_h2_101_switching_protocols_ignored() {
+        let (client, server) = duplex(65536);
+        let server_body = "hello";
+
+        let mut handles = vec![];
+        handles.push(tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                connection.await.unwrap();
+            });
+
+            let mut h2 = h2.ready().await.unwrap();
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("https://www.example.com/")
+                .body(())
+                .unwrap();
+
+            let (response, _) = h2.send_request(request, true).unwrap();
+
+            // Should get 200 directly, no 101
+            let (head, mut body) = response.await.unwrap().into_parts();
+            assert_eq!(head.status, 200);
+            let data = body.data().await.unwrap().unwrap();
+            assert_eq!(data, server_body);
+        }));
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+
+        while let Some(mut http) = HttpSession::from_h2_conn(&mut connection, digest.clone())
+            .await
+            .unwrap()
+        {
+            handles.push(tokio::spawn(async move {
+                // Attempt to send 101 - should be silently ignored
+                let header_101 = ResponseHeader::build(101, None).unwrap();
+                http.write_response_header(Box::new(header_101), false)
+                    .unwrap();
+
+                // Send 200 final response
+                let response_header = Box::new(ResponseHeader::build(200, None).unwrap());
+                http.write_response_header(response_header, false).unwrap();
+                http.write_body(server_body.into(), true).await.unwrap();
+            }));
+        }
+        for handle in handles {
+            assert!(handle.await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_h2_ignore_info_resp() {
+        let (client, server) = duplex(65536);
+        let server_body = "hello";
+
+        let mut handles = vec![];
+        handles.push(tokio::spawn(async move {
+            let (h2, connection) = h2::client::handshake(client).await.unwrap();
+            tokio::spawn(async move {
+                connection.await.unwrap();
+            });
+
+            let mut h2 = h2.ready().await.unwrap();
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("https://www.example.com/")
+                .body(())
+                .unwrap();
+
+            let (response, _) = h2.send_request(request, true).unwrap();
+
+            // Should get 200 directly, 103 was suppressed
+            let (head, mut body) = response.await.unwrap().into_parts();
+            assert_eq!(head.status, 200);
+            let data = body.data().await.unwrap().unwrap();
+            assert_eq!(data, server_body);
+        }));
+
+        let mut connection = handshake(Box::new(server), None).await.unwrap();
+        let digest = Arc::new(Digest::default());
+
+        while let Some(mut http) = HttpSession::from_h2_conn(&mut connection, digest.clone())
+            .await
+            .unwrap()
+        {
+            handles.push(tokio::spawn(async move {
+                // Enable ignore_info_resp
+                http.set_ignore_info_resp(true);
+
+                // Send 103 - should be ignored
+                let mut header_103 = ResponseHeader::build(103, None).unwrap();
+                header_103
+                    .insert_header("link", "</style.css>; rel=preload")
+                    .unwrap();
+                http.write_response_header(Box::new(header_103), false)
+                    .unwrap();
+
+                // Send 200 final response
+                let response_header = Box::new(ResponseHeader::build(200, None).unwrap());
+                http.write_response_header(response_header, false).unwrap();
+                http.write_body(server_body.into(), true).await.unwrap();
+            }));
+        }
+        for handle in handles {
             assert!(handle.await.is_ok());
         }
     }
